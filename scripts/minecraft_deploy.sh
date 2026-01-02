@@ -103,7 +103,7 @@ SYSTEMD
 # S3 sync cron job
 cat > /etc/cron.d/minecraft <<CRON
 SHELL=/bin/bash
-*/$BACKUP_FREQ * * * * minecraft /usr/bin/aws s3 sync $MC_ROOT/ s3://$MC_BUCKET/ --exclude "*.log" && echo "say [Server] World backup completed at $(date '+\%Y-\%m-\%d \%H:\%M:\%S UTC')" > /run/minecraft.stdin
+*/$BACKUP_FREQ * * * * minecraft cd $MC_ROOT && tar -czf /tmp/minecraft-backup-$(date +\%Y\%m\%d-\%H\%M\%S).tar.gz --exclude="*.log" . && aws s3 cp /tmp/minecraft-backup-*.tar.gz s3://$MC_BUCKET/backups/ && rm /tmp/minecraft-backup-*.tar.gz && echo "say [Server] World backup completed at $(date '+\%Y-\%m-\%d \%H:\%M:\%S UTC')" > /run/minecraft.stdin
 CRON
 
 # Set ownership
