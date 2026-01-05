@@ -83,6 +83,49 @@ cat > $MC_ROOT/eula.txt <<EULA
 eula=true
 EULA
 
+# Backup log directory
+mkdir -p /opt/minecraft/logs
+chown minecraft:minecraft /opt/minecraft/logs
+
+# Backup script
+cat > /usr/local/bin/minecraft_backup.sh <<'BACKUP'
+#!/bin/bash
+export PATH=/usr/local/bin:/usr/bin:/bin
+export HOME=/home/minecraft
+export AWS_DEFAULT_REGION=us-east-2
+
+exec >> /opt/minecraft/logs/backup.log 2>&1
+echo "=== Backup started at $(date) ==="
+
+BACKUP_FILE="/tmp/minecraft-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+cd "$MC_ROOT" || exit 1
+echo "Creating tar: $BACKUP_FILE"
+tar --ignore-failed-read --warning=no-file-changed -czf "$BACKUP_FILE" --exclude="*.log" .
+
+if [ ! -f "$BACKUP_FILE" ]; then
+  echo "ERROR: Backup file not created"
+  exit 1
+fi
+
+echo "Uploading to S3..."
+/usr/bin/aws s3 cp "$BACKUP_FILE" s3://$MC_BUCKET/backups/
+AWS_EXIT=$?
+echo "S3 upload exit: $AWS_EXIT"
+
+if [ $AWS_EXIT -eq 0 ]; then
+  echo "Upload succeeded"
+  rm -f "$BACKUP_FILE"
+  echo "Backup file deleted"
+  echo "say [Server] World backup completed at $(date '+%Y-%m-%d %H:%M:%S UTC')" > /run/minecraft.stdin || true
+else
+  echo "S3 upload FAILED"
+fi
+
+echo "=== Backup completed at $(date) ==="
+BACKUP
+
+chmod +x /usr/local/bin/minecraft_backup.sh
+
 # Create systemd service
 cat > /etc/systemd/system/minecraft.service <<SYSTEMD
 [Unit]
@@ -103,7 +146,7 @@ SYSTEMD
 # S3 sync cron job
 cat > /etc/cron.d/minecraft <<CRON
 SHELL=/bin/bash
-*/$BACKUP_FREQ * * * * minecraft cd $MC_ROOT && tar -czf /tmp/minecraft-backup-$(date +\%Y\%m\%d-\%H\%M\%S).tar.gz --exclude="*.log" . && aws s3 cp /tmp/minecraft-backup-*.tar.gz s3://$MC_BUCKET/backups/ && rm /tmp/minecraft-backup-*.tar.gz && echo "say [Server] World backup completed at $(date '+\%Y-\%m-\%d \%H:\%M:\%S UTC')" > /run/minecraft.stdin
+*/$BACKUP_FREQ * * * * minecraft /usr/local/bin/minecraft_backup.sh
 CRON
 
 # Set ownership
