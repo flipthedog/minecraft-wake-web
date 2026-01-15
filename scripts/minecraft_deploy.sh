@@ -1,6 +1,9 @@
 #!/bin/bash
 set -e
 
+# This is a userdata EC2 script that will run once on instance launch to set up
+# a Minecraft server with backup capabilities.
+
 # Variables from Terraform
 MC_ROOT="${mc_root_dir}"
 MC_BUCKET="${backup_bucket_name}"
@@ -51,9 +54,67 @@ CWCONFIG
 # Create minecraft user
 adduser minecraft
 
-# Sync from S3 first
+# Create Minecraft root directory
 mkdir -p $MC_ROOT
-aws s3 sync s3://$MC_BUCKET/ $MC_ROOT/
+chown minecraft:minecraft $MC_ROOT
+
+# Create backup script
+cat > $MC_ROOT/minecraft_backup.sh <<'BACKUPSCRIPT'
+#!/bin/bash
+export PATH=/usr/local/bin:/usr/bin:/bin
+export HOME=/home/minecraft
+export AWS_DEFAULT_REGION=us-east-2
+
+exec >> $MC_ROOT/logs/backup.log 2>&1
+echo "=== Backup started at $(date) ==="
+
+BACKUP_FILE="/tmp/minecraft-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+cd $MC_ROOT || exit 1
+echo "Creating tar: $BACKUP_FILE"
+
+tar --ignore-failed-read --warning=no-file-changed \
+    -czf "$BACKUP_FILE" --exclude="*.log" .
+
+echo "Tar exit code: $?"
+
+if [ ! -f "$BACKUP_FILE" ]; then
+  echo "ERROR: Backup file not created"
+  exit 1
+fi
+
+echo "Uploading to S3..."
+/usr/bin/aws s3 cp "$BACKUP_FILE" s3://$MC_BUCKET/backups/
+AWS_EXIT=$?
+echo "S3 upload exit: $AWS_EXIT"
+
+if [ $AWS_EXIT -eq 0 ]; then
+  echo "Upload succeeded"
+  rm -f "$BACKUP_FILE"
+  echo "Backup file deleted"
+else
+  echo "S3 upload FAILED"
+fi
+
+echo "=== Backup completed at $(date) ==="
+BACKUPSCRIPT
+
+chmod +x $MC_ROOT/minecraft_backup.sh
+chown minecraft:minecraft $MC_ROOT/minecraft_backup.sh
+
+# Create logs directory
+mkdir -p $MC_ROOT/logs
+chown minecraft:minecraft $MC_ROOT/logs
+
+# After creating MC_ROOT and before downloading server.jar
+# Check if there's a backup in S3 and restore it
+LATEST_BACKUP=$(aws s3 ls s3://$MC_BUCKET/backups/ | sort | tail -n 1 | awk '{print $4}')
+if [[ -n "$LATEST_BACKUP" ]]; then
+    echo "Restoring from backup: $LATEST_BACKUP"
+    aws s3 cp s3://$MC_BUCKET/backups/$LATEST_BACKUP /tmp/restore.tar.gz
+    tar -xzf /tmp/restore.tar.gz -C $MC_ROOT
+    rm /tmp/restore.tar.gz
+    chown -R minecraft:minecraft $MC_ROOT
+fi
 
 # Pre-populate server.properties if it doesn't exist
 if [[ ! -f "$MC_ROOT/server.properties" ]]; then
@@ -100,10 +161,9 @@ Restart=on-abort
 WantedBy=multi-user.target
 SYSTEMD
 
-# S3 sync cron job
 cat > /etc/cron.d/minecraft <<CRON
 SHELL=/bin/bash
-*/$BACKUP_FREQ * * * * minecraft cd $MC_ROOT && tar -czf /tmp/minecraft-backup-$(date +\%Y\%m\%d-\%H\%M\%S).tar.gz --exclude="*.log" . && aws s3 cp /tmp/minecraft-backup-*.tar.gz s3://$MC_BUCKET/backups/ && rm /tmp/minecraft-backup-*.tar.gz && echo "say [Server] World backup completed at $(date '+\%Y-\%m-\%d \%H:\%M:\%S UTC')" > /run/minecraft.stdin
+*/$BACKUP_FREQ * * * * minecraft $MC_ROOT/backup.sh
 CRON
 
 # Set ownership

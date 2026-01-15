@@ -145,8 +145,8 @@ module "ec2_minecraft" {
     backup_bucket_name = var.backup_bucket_name
     minecraft_ram      = var.minecraft_ram
     backup_frequency   = var.backup_frequency
-    server_properties  = file("${path.module}/config/server.properties")
-    ops_json          = file("${path.module}/config/ops.json")
+    server_properties  = file("${path.root}/config/server.properties")
+    ops_json          = file("${path.root}/config/ops.json")
 })
 
   # network

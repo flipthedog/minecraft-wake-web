@@ -8,3 +8,5 @@ archive
 *.lock*
 index.html
 notes
+config/server.properties
+config/ops.json
