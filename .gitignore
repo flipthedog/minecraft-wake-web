@@ -10,3 +10,4 @@ index.html
 notes
 config/server.properties
 config/ops.json
+*.tfvars

@@ -4,6 +4,12 @@ variable "name" {
     default     = "minecraft-terraform"
 }
 
+variable "region" {
+  description = "AWS region to deploy resources in"
+  type        = string
+  default     = "us-east-2"
+}
+
 variable "public_bucket_name" {
   description = "Name of the S3 bucket for the Minecraft wake website"
   type        = string
@@ -40,7 +46,7 @@ variable "mc_root_dir" {
 
 variable "tags" {
   description = "Any extra tags to assign to objects"
-  type        = map
+  type        = map(string)
   default     = {}
 }
 

@@ -10,6 +10,7 @@ MC_BUCKET="${backup_bucket_name}"
 JAVA_MX="${minecraft_ram}M"
 JAVA_MS="${minecraft_ram}M"
 BACKUP_FREQ="${backup_frequency}"  # in minutes
+BACKUP_NAME="${backup_name}"
 MC_VERSION="latest"
 MINECRAFT_JAR="server.jar"
 
@@ -68,7 +69,7 @@ export AWS_DEFAULT_REGION=us-east-2
 exec >> $MC_ROOT/logs/backup.log 2>&1
 echo "=== Backup started at $(date) ==="
 
-BACKUP_FILE="/tmp/minecraft-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+BACKUP_FILE="/tmp/minecraft-backup-${BACKUP_NAME}-$(date +%Y%m%d-%H%M%S).tar.gz"
 cd $MC_ROOT || exit 1
 echo "Creating tar: $BACKUP_FILE"
 
@@ -163,7 +164,7 @@ SYSTEMD
 
 cat > /etc/cron.d/minecraft <<CRON
 SHELL=/bin/bash
-*/$BACKUP_FREQ * * * * minecraft $MC_ROOT/backup.sh
+*/$BACKUP_FREQ * * * * minecraft $MC_ROOT/minecraft_backup.sh
 CRON
 
 # Set ownership
