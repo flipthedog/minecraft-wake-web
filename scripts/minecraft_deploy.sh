@@ -70,6 +70,7 @@ exec >> $MC_ROOT/logs/backup.log 2>&1
 echo "=== Backup started at $(date) ==="
 
 BACKUP_FILE="/tmp/minecraft-backup-${BACKUP_NAME}-$(date +%Y%m%d-%H%M%S).tar.gz"
+S3_BACKUP_PREFIX="s3://$MC_BUCKET/backups/$BACKUP_NAME"
 cd $MC_ROOT || exit 1
 echo "Creating tar: $BACKUP_FILE"
 
@@ -83,8 +84,8 @@ if [ ! -f "$BACKUP_FILE" ]; then
   exit 1
 fi
 
-echo "Uploading to S3..."
-/usr/bin/aws s3 cp "$BACKUP_FILE" s3://$MC_BUCKET/backups/
+echo "Uploading to S3 at $S3_BACKUP_PREFIX ..."
+/usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_BACKUP_PREFIX/"
 AWS_EXIT=$?
 echo "S3 upload exit: $AWS_EXIT"
 
@@ -107,14 +108,14 @@ mkdir -p $MC_ROOT/logs
 chown minecraft:minecraft $MC_ROOT/logs
 
 # After creating MC_ROOT and before downloading server.jar
-# Check if there's a backup in S3 and restore it
-LATEST_BACKUP=$(aws s3 ls s3://$MC_BUCKET/backups/ | sort | tail -n 1 | awk '{print $4}')
+# Check if there's a backup in S3 and restore it (scoped to this server's folder)
+LATEST_BACKUP=$(aws s3 ls "$S3_BACKUP_PREFIX/" | sort | tail -n 1 | awk '{print $4}')
 if [[ -n "$LATEST_BACKUP" ]]; then
-    echo "Restoring from backup: $LATEST_BACKUP"
-    aws s3 cp s3://$MC_BUCKET/backups/$LATEST_BACKUP /tmp/restore.tar.gz
-    tar -xzf /tmp/restore.tar.gz -C $MC_ROOT
-    rm /tmp/restore.tar.gz
-    chown -R minecraft:minecraft $MC_ROOT
+  echo "Restoring from backup: $LATEST_BACKUP"
+  aws s3 cp "$S3_BACKUP_PREFIX/$LATEST_BACKUP" /tmp/restore.tar.gz
+  tar -xzf /tmp/restore.tar.gz -C $MC_ROOT
+  rm /tmp/restore.tar.gz
+  chown -R minecraft:minecraft $MC_ROOT
 fi
 
 # Pre-populate server.properties if it doesn't exist
