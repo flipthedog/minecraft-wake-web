@@ -1,5 +1,5 @@
-#Minecraft server properties
-#Wed Dec 24 02:17:01 UTC 2025
+# Minecraft server properties
+# Wed Dec 24 02:17:01 UTC 2025
 accepts-transfers=false
 allow-flight=false
 broadcast-console-to-ops=true
@@ -66,4 +66,4 @@ text-filtering-config=
 text-filtering-version=0
 use-native-transport=true
 view-distance=10
-white-list=false
+white-list=true

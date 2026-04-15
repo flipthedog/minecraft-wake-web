@@ -15,9 +15,12 @@ variable "public_bucket_name" {
   type        = string
 }
 
-variable "minecraft_instance_id" {
-  description = "EC2 instance ID of the Minecraft server"
-  type        = string
+# Optional override map for per-server website buckets. If empty, bucket names
+# default to "${var.public_bucket_name}-${server}".
+variable "public_bucket_names" {
+  description = "Map of website bucket names keyed by server name"
+  type        = map(string)
+  default     = {}
 }
 
 variable "instance_type" {
@@ -96,4 +99,62 @@ variable "backup_frequency" {
   description = "Frequency of backups in minutes"
   type        = number
   default     = 15
+}
+
+variable "api_throttle_rate_limit" {
+  description = "Steady-state request rate limit for the public API stage"
+  type        = number
+  default     = 0.2
+}
+
+variable "api_throttle_burst_limit" {
+  description = "Burst request limit for the public API stage"
+  type        = number
+  default     = 1
+}
+
+variable "lambda_reserved_concurrency" {
+  description = "Hard concurrency cap for the start-server Lambda"
+  type        = number
+  default     = 1
+}
+
+variable "turnstile_site_key" {
+  description = "Cloudflare Turnstile site key embedded in the public website"
+  type        = string
+}
+
+variable "turnstile_secret_key" {
+  description = "Cloudflare Turnstile secret key used by Lambda to verify challenge tokens"
+  type        = string
+  sensitive   = true
+}
+
+variable "turnstile_allowed_hostnames" {
+  description = "Allowed Turnstile hostnames returned by verification; leave empty to skip hostname checks"
+  type        = list(string)
+  default     = []
+}
+
+# Map of Minecraft servers to create. Each key is the server name used for
+# resource naming, API routing, backup prefixes, and SSM parameter scoping.
+variable "servers" {
+  description = "Map of minecraft servers to create"
+  type = map(object({
+    instance_type               = string
+    mc_port                     = number
+    minecraft_ram               = number
+    backup_frequency            = number
+    allowed_cidrs               = optional(list(string), ["0.0.0.0/0"])
+    subnet_id                   = optional(string)
+    backup_bucket_name          = optional(string)
+    associate_public_ip_address = optional(bool, true)
+    server_properties_file      = optional(string)
+    ops_json_file               = optional(string)
+    whitelist_json_file         = optional(string)
+    server_download_url         = optional(string)
+    tags                        = optional(map(string), {})
+    region                      = string
+  }))
+  default = {}
 }

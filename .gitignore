@@ -1,13 +1,27 @@
+# Terraform state files
 *.tfstate
 *.tfstate.*
 .terraform/
 terraform.tfvars
-instance_types.csv
-archive
+*.tfvars
+
+
+
+# Generated on run
 *.zip
 *.lock*
-index.html
-notes
+*.html
+
+# Server Configuration files
 config/server.properties
 config/ops.json
-*.tfvars
+*ops.json
+*.properties
+*whitelist.json
+
+# Personal notes
+notes
+
+# old stuff
+archive
+
