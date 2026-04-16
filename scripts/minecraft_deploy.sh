@@ -91,17 +91,25 @@ BACKUP_BASENAME="$(basename "$BACKUP_FILE")"
 S3_TIMESTAMP_KEY="$S3_BACKUP_PREFIX/$BACKUP_BASENAME"
 
 backup_save_disabled=0
+
+send_mc_fifo_cmd() {
+  local cmd="$1"
+  if [ -p /run/minecraft.stdin ]; then
+    timeout 5s /bin/bash -lc "printf '%s\\n' \"$cmd\" > /run/minecraft.stdin" || true
+  fi
+}
+
 if systemctl is-active --quiet minecraft.service && [ -p /run/minecraft.stdin ]; then
   # Pause world auto-saving briefly so tar reads a consistent world state.
-  echo "save-off" > /run/minecraft.stdin || true
-  echo "save-all flush" > /run/minecraft.stdin || true
+  send_mc_fifo_cmd "save-off"
+  send_mc_fifo_cmd "save-all flush"
   backup_save_disabled=1
   sleep 3
 fi
 
 restore_save_state() {
-  if [ "$backup_save_disabled" -eq 1 ] && [ -p /run/minecraft.stdin ]; then
-    echo "save-on" > /run/minecraft.stdin || true
+  if [ "$backup_save_disabled" -eq 1 ]; then
+    send_mc_fifo_cmd "save-on"
   fi
 }
 
@@ -239,7 +247,10 @@ chown minecraft:minecraft $MC_ROOT/start
 cat > $MC_ROOT/stop <<'STOPSCRIPT'
 #!/bin/bash
 set -e
-echo "/stop" > /run/minecraft.stdin
+
+if [ -p /run/minecraft.stdin ]; then
+  timeout 5s /bin/bash -lc 'echo "/stop" > /run/minecraft.stdin' || true
+fi
 STOPSCRIPT
 chmod +x $MC_ROOT/stop
 chown minecraft:minecraft $MC_ROOT/stop
@@ -249,6 +260,9 @@ chown minecraft:minecraft $MC_ROOT/stop
 cat > $MC_ROOT/monitor <<'MONITORSCRIPT'
 #!/bin/bash
 set -e
+
+exec >> /opt/minecraft/server/logs/monitor.log 2>&1
+echo "=== Monitor started at $(date) ==="
 
 TIMER_PARAM="/minecraft/${backup_name}/shutdown_timer"
 DEFAULT_SHUTDOWN_TIMER=900
@@ -268,23 +282,46 @@ else
 fi
 
 lastdisconnect=0
-while true; do
-  connections=$(netstat -antp 2>/dev/null | grep ":$MC_PORT" | grep ESTABLISHED | wc -l)
 
-  if [ "$connections" -eq 0 ]; then
+get_active_connections() {
+  if command -v ss >/dev/null 2>&1; then
+    ss -Htan state established "( sport = :$MC_PORT )" 2>/dev/null \
+      | awk '$4 !~ /127\.0\.0\.1:/ && $4 !~ /\[::1\]:/ {count++} END {print count+0}'
+    return
+  fi
+
+  if command -v netstat >/dev/null 2>&1; then
+    netstat -ant 2>/dev/null \
+      | awk -v port=":$MC_PORT" '$4 ~ port && $6 == "ESTABLISHED" && $4 !~ /127\.0\.0\.1:/ && $4 !~ /\[::1\]:/ {count++} END {print count+0}'
+    return
+  fi
+
+  echo 0
+}
+
+while true; do
+  now=$(date +%s)
+  connections=$(get_active_connections)
+
+  if ! [[ "$connections" =~ ^[0-9]+$ ]]; then
+    connections=0
+  fi
+
+  if [ "$connections" -gt 0 ]; then
+    lastdisconnect=0
+  else
     if [ "$lastdisconnect" -eq 0 ]; then
-      lastdisconnect=$(date +%s)
+      lastdisconnect="$now"
     else
-      now=$(date +%s)
       elapsed=$((now - lastdisconnect))
       if [ "$elapsed" -ge "$SHUTDOWN_TIMER" ]; then
-        /usr/bin/sudo systemctl stop minecraft || true
-        /usr/bin/sudo shutdown -h now
+        echo "No active players for $elapsed seconds; stopping minecraft and powering off"
+        /usr/bin/systemctl stop minecraft --no-block || true
+        sleep 10
+        /usr/sbin/shutdown -h now || /usr/bin/systemctl poweroff -i || true
         break
       fi
     fi
-  else
-    lastdisconnect=0
   fi
 
   sleep 30
@@ -304,7 +341,7 @@ User=minecraft
 WorkingDirectory=$MC_ROOT
 ExecStart=$MC_ROOT/start
 # Flush world state before stop, then trigger a final backup upload.
-ExecStop=/bin/bash -lc 'echo "/save-all flush" > /run/minecraft.stdin; sleep 5; echo "/stop" > /run/minecraft.stdin'
+ExecStop=/bin/bash -lc "if [ -p /run/minecraft.stdin ]; then timeout 5s /bin/bash -lc 'echo \"/save-all flush\" > /run/minecraft.stdin' || true; sleep 5; timeout 5s /bin/bash -lc 'echo \"/stop\" > /run/minecraft.stdin' || true; fi"
 ExecStopPost=-$MC_ROOT/minecraft_backup.sh
 TimeoutStopSec=900
 Restart=on-failure
@@ -334,9 +371,11 @@ Description=Monitor Minecraft server for inactivity
 Wants=network-online.target
 
 [Service]
-User=ec2-user
+User=root
 WorkingDirectory=$MC_ROOT
 ExecStart=$MC_ROOT/monitor
+Restart=always
+RestartSec=10
 StandardInput=null
 
 [Install]
