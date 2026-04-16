@@ -19,7 +19,6 @@ data "aws_subnets" "default" {
 locals {
   vpc_id             = var.vpc_id != "" ? var.vpc_id : data.aws_vpc.default.id
   subnet_id          = var.subnet_id != "" ? var.subnet_id : data.aws_subnets.default.ids[0]
-  backup_bucket_name = var.backup_bucket_name
 }
 
 module "minecraft_server" {
@@ -34,7 +33,7 @@ module "minecraft_server" {
   mc_port                     = each.value.mc_port
   allowed_cidrs               = try(each.value.allowed_cidrs, ["0.0.0.0/0"])
   mc_root_dir                 = var.mc_root_dir
-  backup_bucket_name          = var.backup_bucket_name
+  backup_bucket_name          = each.value.backup_bucket_name
   minecraft_ram               = each.value.minecraft_ram
   backup_frequency            = each.value.backup_frequency
   associate_public_ip_address = try(each.value.associate_public_ip_address, true)

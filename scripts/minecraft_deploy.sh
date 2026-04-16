@@ -9,10 +9,12 @@ MC_ROOT="${mc_root_dir}"
 MC_BUCKET="${backup_bucket_name}"
 JAVA_MX="${minecraft_ram}M"
 JAVA_MS="${minecraft_ram}M"
+MC_PORT="${mc_port}"
 BACKUP_FREQ="${backup_frequency}"  # in minutes
 BACKUP_NAME="${backup_name}"
 S3_BACKUP_PREFIX="s3://$MC_BUCKET/backups/$BACKUP_NAME"
 S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar.gz"
+S3_BACKUP_PREFIX_KEY="backups/$BACKUP_NAME/"
 MC_VERSION="latest"
 MINECRAFT_JAR="server.jar"
 
@@ -21,7 +23,7 @@ sudo yum update -y
 # Install dependencies -- This is for an ARM instance (t4g)
 rpm -ivh https://corretto.aws/downloads/latest/amazon-corretto-25-aarch64-linux-jdk.rpm || true
 
-yum install -y amazon-cloudwatch-agent jq cronie
+yum install -y amazon-cloudwatch-agent jq cronie net-tools
 
 # Configure CloudWatch Logs agent
 cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<CWCONFIG
@@ -79,35 +81,63 @@ MC_BUCKET="${backup_bucket_name}"
 BACKUP_NAME="${backup_name}"
 S3_BACKUP_PREFIX="s3://$MC_BUCKET/backups/$BACKUP_NAME"
 S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar.gz"
+S3_BACKUP_PREFIX_KEY="backups/$BACKUP_NAME/"
 
 exec >> $MC_ROOT/logs/backup.log 2>&1
 echo "=== Backup started at $(date) ==="
 
 BACKUP_FILE="/tmp/minecraft-backup-$BACKUP_NAME-$(date +%Y%m%d-%H%M%S).tar.gz"
+BACKUP_BASENAME="$(basename "$BACKUP_FILE")"
+S3_TIMESTAMP_KEY="$S3_BACKUP_PREFIX/$BACKUP_BASENAME"
+
+backup_save_disabled=0
+if systemctl is-active --quiet minecraft.service && [ -p /run/minecraft.stdin ]; then
+  # Pause world auto-saving briefly so tar reads a consistent world state.
+  echo "save-off" > /run/minecraft.stdin || true
+  echo "save-all flush" > /run/minecraft.stdin || true
+  backup_save_disabled=1
+  sleep 3
+fi
+
+restore_save_state() {
+  if [ "$backup_save_disabled" -eq 1 ] && [ -p /run/minecraft.stdin ]; then
+    echo "save-on" > /run/minecraft.stdin || true
+  fi
+}
+
+trap restore_save_state EXIT
+
 cd $MC_ROOT || exit 1
 echo "Creating tar: $BACKUP_FILE"
 
-tar --ignore-failed-read --warning=no-file-changed \
-    -czf "$BACKUP_FILE" --exclude="*.log" .
-
-echo "Tar exit code: $?"
+if ! tar --ignore-failed-read --warning=no-file-changed \
+    -czf "$BACKUP_FILE" --exclude="*.log" .; then
+  echo "ERROR: Tar creation failed"
+  exit 1
+fi
 
 if [ ! -f "$BACKUP_FILE" ]; then
   echo "ERROR: Backup file not created"
   exit 1
 fi
 
-echo "Uploading to S3 at $S3_BACKUP_KEY ..."
-/usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_BACKUP_KEY"
-AWS_EXIT=$?
-echo "S3 upload exit: $AWS_EXIT"
+echo "Uploading timestamped backup to $S3_TIMESTAMP_KEY ..."
+/usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_TIMESTAMP_KEY"
+AWS_TS_EXIT=$?
+echo "Timestamped upload exit: $AWS_TS_EXIT"
 
-if [ $AWS_EXIT -eq 0 ]; then
+echo "Updating latest pointer at $S3_BACKUP_KEY ..."
+/usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_BACKUP_KEY"
+AWS_LATEST_EXIT=$?
+echo "Latest upload exit: $AWS_LATEST_EXIT"
+
+if [ $AWS_TS_EXIT -eq 0 ] && [ $AWS_LATEST_EXIT -eq 0 ]; then
   echo "Upload succeeded"
   rm -f "$BACKUP_FILE"
   echo "Backup file deleted"
 else
   echo "S3 upload FAILED"
+  exit 1
 fi
 
 echo "=== Backup completed at $(date) ==="
@@ -121,13 +151,35 @@ mkdir -p $MC_ROOT/logs
 chown minecraft:minecraft $MC_ROOT/logs
 
 # After creating MC_ROOT and before downloading server.jar
-# Restore latest (current version) if present at fixed key
+# Restore latest backup if present. If latest is missing, fall back to newest
+# object under backups/$BACKUP_NAME/.
+RESTORE_SOURCE=""
 if aws s3 ls "$S3_BACKUP_KEY" >/dev/null 2>&1; then
-  echo "Restoring from backup at $S3_BACKUP_KEY"
-  aws s3 cp "$S3_BACKUP_KEY" /tmp/restore.tar.gz
-  tar -xzf /tmp/restore.tar.gz -C $MC_ROOT
-  rm /tmp/restore.tar.gz
+  RESTORE_SOURCE="$S3_BACKUP_KEY"
+else
+  LATEST_KEY=$(aws s3api list-objects-v2 \
+    --bucket "$MC_BUCKET" \
+    --prefix "$S3_BACKUP_PREFIX_KEY" \
+    --query 'reverse(sort_by(Contents,&LastModified))[0].Key' \
+    --output text 2>/dev/null || true)
+  if [ -n "$LATEST_KEY" ] && [ "$LATEST_KEY" != "None" ]; then
+    RESTORE_SOURCE="s3://$MC_BUCKET/$LATEST_KEY"
+  fi
+fi
+
+if [ -n "$RESTORE_SOURCE" ]; then
+  echo "Restoring from backup at $RESTORE_SOURCE"
+  aws s3 cp "$RESTORE_SOURCE" /tmp/restore.tar.gz
+  if tar -tzf /tmp/restore.tar.gz >/dev/null 2>&1; then
+    tar -xzf /tmp/restore.tar.gz -C $MC_ROOT
+    echo "Backup restore completed"
+  else
+    echo "Backup restore skipped: archive failed integrity check"
+  fi
+  rm -f /tmp/restore.tar.gz
   chown -R minecraft:minecraft $MC_ROOT
+else
+  echo "No backup found at $S3_BACKUP_KEY or under $S3_BACKUP_PREFIX"
 fi
 
 # Pre-populate server.properties if it doesn't exist
@@ -144,36 +196,152 @@ ${ops_json}
 OPS
 fi
 
-# Download server if not in S3
-if [[ ! -e "$MC_ROOT/$MINECRAFT_JAR" ]]; then
-    wget -O $MC_ROOT/version_manifest.json https://launchermeta.mojang.com/mc/game/version_manifest.json
-    MC_VERS=$(jq -r '.["latest"]["release"]' $MC_ROOT/version_manifest.json)
-    VERSIONS_URL=$(jq -r '.["versions"][] | select(.id == "'$MC_VERS'") | .url' $MC_ROOT/version_manifest.json)
-    SERVER_URL=$(curl -s $VERSIONS_URL | jq -r '.downloads.server.url')
-    wget -O $MC_ROOT/$MINECRAFT_JAR $SERVER_URL
-fi
+# Always download latest server.jar (ignores any server.jar restored from backup)
+wget -O $MC_ROOT/version_manifest.json https://launchermeta.mojang.com/mc/game/version_manifest.json
+MC_VERS=$(jq -r '.["latest"]["release"]' $MC_ROOT/version_manifest.json)
+VERSIONS_URL=$(jq -r '.["versions"][] | select(.id == "'$MC_VERS'") | .url' $MC_ROOT/version_manifest.json)
+SERVER_URL=$(curl -s $VERSIONS_URL | jq -r '.downloads.server.url')
+wget -O $MC_ROOT/$MINECRAFT_JAR $SERVER_URL
+echo "Downloaded Minecraft server version $MC_VERS"
 
 # Accept EULA
 cat > $MC_ROOT/eula.txt <<EULA
 eula=true
 EULA
 
-# Create systemd service
+# Build start script so RAM can be controlled via SSM with safe fallbacks.
+cat > $MC_ROOT/start <<'STARTSCRIPT'
+#!/bin/bash
+set -e
+
+RAM_PARAM="/minecraft/${backup_name}/ram"
+DEFAULT_RAM="${minecraft_ram}M"
+
+ram_value=""
+if ram_value=$(aws ssm get-parameter --name "$RAM_PARAM" --query "Parameter.Value" --output text 2>/dev/null); then
+  :
+else
+  ram_value=""
+fi
+
+if [[ "$ram_value" =~ ^[0-9]+$ ]] && [ "$ram_value" -gt 0 ]; then
+  ram_size="$${ram_value}M"
+else
+  ram_size="$DEFAULT_RAM"
+fi
+
+exec /usr/bin/java -Xmx"$ram_size" -Xms"$ram_size" -jar server.jar nogui
+STARTSCRIPT
+chmod +x $MC_ROOT/start
+chown minecraft:minecraft $MC_ROOT/start
+
+# Stop script uses the FIFO created by minecraft.socket.
+cat > $MC_ROOT/stop <<'STOPSCRIPT'
+#!/bin/bash
+set -e
+echo "/stop" > /run/minecraft.stdin
+STOPSCRIPT
+chmod +x $MC_ROOT/stop
+chown minecraft:minecraft $MC_ROOT/stop
+
+# Monitor script checks active player connections and shuts down the host after
+# a configurable period of inactivity.
+cat > $MC_ROOT/monitor <<'MONITORSCRIPT'
+#!/bin/bash
+set -e
+
+TIMER_PARAM="/minecraft/${backup_name}/shutdown_timer"
+DEFAULT_SHUTDOWN_TIMER=900
+MC_PORT="${mc_port}"
+
+shutdown_timer="$DEFAULT_SHUTDOWN_TIMER"
+if shutdown_timer=$(aws ssm get-parameter --name "$TIMER_PARAM" --query "Parameter.Value" --output text 2>/dev/null); then
+  :
+else
+  shutdown_timer="$DEFAULT_SHUTDOWN_TIMER"
+fi
+
+if [[ "$shutdown_timer" =~ ^[0-9]+$ ]] && [ "$shutdown_timer" -ge 300 ]; then
+  SHUTDOWN_TIMER="$shutdown_timer"
+else
+  SHUTDOWN_TIMER="$DEFAULT_SHUTDOWN_TIMER"
+fi
+
+lastdisconnect=0
+while true; do
+  connections=$(netstat -antp 2>/dev/null | grep ":$MC_PORT" | grep ESTABLISHED | wc -l)
+
+  if [ "$connections" -eq 0 ]; then
+    if [ "$lastdisconnect" -eq 0 ]; then
+      lastdisconnect=$(date +%s)
+    else
+      now=$(date +%s)
+      elapsed=$((now - lastdisconnect))
+      if [ "$elapsed" -ge "$SHUTDOWN_TIMER" ]; then
+        /usr/bin/sudo systemctl stop minecraft || true
+        /usr/bin/sudo shutdown -h now
+        break
+      fi
+    fi
+  else
+    lastdisconnect=0
+  fi
+
+  sleep 30
+done
+MONITORSCRIPT
+chmod +x $MC_ROOT/monitor
+chown minecraft:minecraft $MC_ROOT/monitor
+
+# Create systemd units for the Minecraft server and monitor.
 cat > /etc/systemd/system/minecraft.service <<SYSTEMD
 [Unit]
 Description=Minecraft Server
 After=network.target
 
 [Service]
-Type=simple
 User=minecraft
 WorkingDirectory=$MC_ROOT
-ExecStart=/usr/bin/java -Xmx$JAVA_MX -Xms$JAVA_MS -jar $MINECRAFT_JAR nogui
-Restart=on-abort
+ExecStart=$MC_ROOT/start
+# Flush world state before stop, then trigger a final backup upload.
+ExecStop=/bin/bash -lc 'echo "/save-all flush" > /run/minecraft.stdin; sleep 5; echo "/stop" > /run/minecraft.stdin'
+ExecStopPost=-$MC_ROOT/minecraft_backup.sh
+TimeoutStopSec=900
+Restart=on-failure
+Sockets=minecraft.socket
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
 SYSTEMD
+
+cat > /etc/systemd/system/minecraft.socket <<SOCKET
+[Unit]
+PartOf=minecraft.service
+
+[Socket]
+ListenFIFO=%t/minecraft.stdin
+
+[Install]
+WantedBy=sockets.target
+SOCKET
+
+cat > /etc/systemd/system/monitor_minecraft.service <<MONITORUNIT
+[Unit]
+Description=Monitor Minecraft server for inactivity
+Wants=network-online.target
+
+[Service]
+User=ec2-user
+WorkingDirectory=$MC_ROOT
+ExecStart=$MC_ROOT/monitor
+StandardInput=null
+
+[Install]
+WantedBy=multi-user.target
+MONITORUNIT
 
 mkdir -p /etc/cron.d
 cat > /etc/cron.d/minecraft <<CRON
@@ -189,5 +357,9 @@ chown -R minecraft:minecraft $MC_ROOT
 systemctl daemon-reload
 systemctl enable crond
 systemctl start crond
+systemctl enable minecraft.socket
+systemctl start minecraft.socket
 systemctl enable minecraft
 systemctl start minecraft
+systemctl enable monitor_minecraft.service
+systemctl start monitor_minecraft.service

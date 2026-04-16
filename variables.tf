@@ -59,12 +59,6 @@ variable "backup_bucket_object_versioning" {
   default     = true
 }
 
-variable "backup_bucket_name" {
-  description = "Name of the S3 bucket for backing up Minecraft server data"
-  type        = string
-  default     = "minecraft-backup-bucket"
-}
-
 variable "vpc_id" {
   description = "VPC for security group"
   type        = string
@@ -145,9 +139,9 @@ variable "servers" {
     mc_port                     = number
     minecraft_ram               = number
     backup_frequency            = number
+    backup_bucket_name          = string
     allowed_cidrs               = optional(list(string), ["0.0.0.0/0"])
     subnet_id                   = optional(string)
-    backup_bucket_name          = optional(string)
     associate_public_ip_address = optional(bool, true)
     server_properties_file      = optional(string)
     ops_json_file               = optional(string)

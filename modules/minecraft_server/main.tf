@@ -157,6 +157,7 @@ module "ec2" {
     mc_root_dir               = var.mc_root_dir
     backup_bucket_name        = var.backup_bucket_name
     minecraft_ram             = var.minecraft_ram
+    mc_port                   = var.mc_port
     backup_frequency          = var.backup_frequency
     backup_name               = var.name
     server_properties         = local.server_properties
@@ -189,13 +190,13 @@ resource "aws_ssm_parameter" "instance_id" {
 }
 
 resource "aws_ssm_parameter" "minecraft_ram" {
-  name  = "/mc/${var.name}/ram"
+  name  = "/minecraft/${var.name}/ram"
   type  = "String"
   value = tostring(var.minecraft_ram)
 }
 
 resource "aws_ssm_parameter" "shutdown_timer" {
-  name  = "/mc/${var.name}/shutdown_timer"
+  name  = "/minecraft/${var.name}/shutdown_timer"
   type  = "String"
   value = tostring(var.shutdown_timer)
 }
