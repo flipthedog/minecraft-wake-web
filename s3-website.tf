@@ -1,11 +1,16 @@
-// provision an S3 bucket for static website hosting
-
-resource "aws_s3_bucket" "my_bucket" {
-  bucket = var.public_bucket_name
+locals {
+  website_buckets = { for k in keys(var.servers) : k => lookup(var.public_bucket_names, k, "${var.public_bucket_name}-${k}") }
 }
 
-resource "aws_s3_bucket_website_configuration" "my_bucket_website" {
-  bucket = aws_s3_bucket.my_bucket.id
+# One website bucket per server
+resource "aws_s3_bucket" "site" {
+  for_each = local.website_buckets
+  bucket   = each.value
+}
+
+resource "aws_s3_bucket_website_configuration" "site" {
+  for_each = aws_s3_bucket.site
+  bucket   = each.value.id
 
   index_document {
     suffix = "index.html"
@@ -16,8 +21,9 @@ resource "aws_s3_bucket_website_configuration" "my_bucket_website" {
   }
 }
 
-resource "aws_s3_bucket_public_access_block" "my_bucket_pab" {
-  bucket = aws_s3_bucket.my_bucket.id
+resource "aws_s3_bucket_public_access_block" "site" {
+  for_each = aws_s3_bucket.site
+  bucket   = each.value.id
 
   block_public_acls       = false
   block_public_policy     = false
@@ -26,8 +32,9 @@ resource "aws_s3_bucket_public_access_block" "my_bucket_pab" {
 }
 
 # Bucket policy to allow public read access
-resource "aws_s3_bucket_policy" "my_bucket_policy" {
-  bucket = aws_s3_bucket.my_bucket.id
+resource "aws_s3_bucket_policy" "site" {
+  for_each = aws_s3_bucket.site
+  bucket   = each.value.id
 
   policy = jsonencode({
     Version = "2012-10-17"
@@ -37,32 +44,37 @@ resource "aws_s3_bucket_policy" "my_bucket_policy" {
         Effect    = "Allow"
         Principal = "*"
         Action    = "s3:GetObject"
-        Resource  = "${aws_s3_bucket.my_bucket.arn}/*"
+        Resource  = "${each.value.arn}/*"
       }
     ]
   })
 
-  depends_on = [aws_s3_bucket_public_access_block.my_bucket_pab]
+  depends_on = [aws_s3_bucket_public_access_block.site]
 }
 
 resource "local_file" "index_html" {
-  content = templatefile("${path.module}/index.html.tpl", {
-    api_url = "https://${aws_api_gateway_rest_api.minecraft_api.id}.execute-api.${data.aws_region.current.id}.amazonaws.com/${aws_api_gateway_stage.prod.stage_name}/start"
-    api_key = aws_api_gateway_api_key.minecraft_key.value
+  for_each = local.website_buckets
+
+  content = templatefile("${path.module}/site/index.html.tpl", {
+    api_url             = "https://${aws_api_gateway_rest_api.minecraft_api.id}.execute-api.${data.aws_region.current.id}.amazonaws.com/${aws_api_gateway_stage.prod.stage_name}/start/${each.key}"
+    server_name         = each.key
+    turnstile_site_key  = var.turnstile_site_key
   })
-  filename = "${path.module}/index.html"
+
+  filename = "${path.module}/site/index-${each.key}.html"
 }
 
 # Upload the generated index.html
 resource "aws_s3_object" "index" {
-  bucket       = aws_s3_bucket.my_bucket.id
+  for_each    = local.website_buckets
+  bucket       = aws_s3_bucket.site[each.key].id
   key          = "index.html"
-  source       = local_file.index_html.filename
+  source       = local_file.index_html[each.key].filename
   content_type = "text/html"
-  etag         = local_file.index_html.content_md5
+  etag         = local_file.index_html[each.key].content_md5
 }
 
-# Output the website URL
-output "website_url" {
-  value = "http://${aws_s3_bucket_website_configuration.my_bucket_website.website_endpoint}"
+# Output the website URLs keyed by server
+output "website_urls" {
+  value = { for k, cfg in aws_s3_bucket_website_configuration.site : k => "http://${cfg.website_endpoint}" }
 }
