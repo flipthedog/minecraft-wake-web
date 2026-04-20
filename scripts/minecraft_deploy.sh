@@ -13,7 +13,8 @@ MC_PORT="${mc_port}"
 BACKUP_FREQ="${backup_frequency}"  # in minutes
 BACKUP_NAME="${backup_name}"
 S3_BACKUP_PREFIX="s3://$MC_BUCKET/backups/$BACKUP_NAME"
-S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar.gz"
+S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar"
+S3_BACKUP_KEY_GZ="$S3_BACKUP_PREFIX/latest.tar.gz"
 S3_BACKUP_PREFIX_KEY="backups/$BACKUP_NAME/"
 MINECRAFT_JAR="server.jar"
 TECHNIC_SERVER_ZIP_URL="${server_download_url}"
@@ -85,24 +86,56 @@ MC_ROOT="${mc_root_dir}"
 MC_BUCKET="${backup_bucket_name}"
 BACKUP_NAME="${backup_name}"
 S3_BACKUP_PREFIX="s3://$MC_BUCKET/backups/$BACKUP_NAME"
-S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar.gz"
+S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar"
+LOCK_FILE="/tmp/minecraft-backup-$BACKUP_NAME.lock"
+
+TAR_TIMEOUT="1200"
+UPLOAD_TIMEOUT="900"
 
 exec >> $MC_ROOT/logs/backup.log 2>&1
 echo "=== Backup started at $(date) ==="
 
-BACKUP_FILE="/tmp/minecraft-backup-$BACKUP_NAME-$(date +%Y%m%d-%H%M%S).tar.gz"
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "Another backup is already running; skipping"
+  exit 0
+fi
+
+BACKUP_FILE="/tmp/minecraft-backup-$BACKUP_NAME-$(date +%Y%m%d-%H%M%S).tar"
 S3_TIMESTAMP_KEY="$S3_BACKUP_PREFIX/$(basename "$BACKUP_FILE")"
 
 cd $MC_ROOT || exit 1
-tar --ignore-failed-read --warning=no-file-changed -czf "$BACKUP_FILE" --exclude="*.log" . || true
+# Back up only mutable game state to keep IO/CPU low on small instances.
+backup_targets=()
+
+for path in world world_nether world_the_end config \
+  server.properties ops.json whitelist.json banned-ips.json banned-players.json \
+  usercache.json eula.txt; do
+  if [ -e "$path" ]; then
+    backup_targets+=("$path")
+  fi
+done
+
+if [ $${#backup_targets[@]} -eq 0 ]; then
+  echo "ERROR: No backup targets found"
+  exit 1
+fi
+
+if ! timeout "$TAR_TIMEOUT" ionice -c3 nice -n 19 \
+  tar --ignore-failed-read --warning=no-file-changed \
+  -cf "$BACKUP_FILE" "$${backup_targets[@]}"; then
+  echo "ERROR: Tar creation timed out or failed"
+  rm -f "$BACKUP_FILE"
+  exit 1
+fi
 
 if [ ! -s "$BACKUP_FILE" ]; then
   echo "ERROR: Backup file not created or empty"
   exit 1
 fi
 
-/usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_TIMESTAMP_KEY" \
-  && /usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_BACKUP_KEY" \
+timeout "$UPLOAD_TIMEOUT" ionice -c3 nice -n 19 /usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_TIMESTAMP_KEY" \
+  && timeout "$UPLOAD_TIMEOUT" ionice -c3 nice -n 19 /usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_BACKUP_KEY" \
   && echo "Upload succeeded" \
   || { echo "S3 upload FAILED"; rm -f "$BACKUP_FILE"; exit 1; }
 
@@ -121,8 +154,18 @@ chown minecraft:minecraft $MC_ROOT/logs
 # Restore latest backup if present. If latest is missing, fall back to newest
 # object under backups/$BACKUP_NAME/.
 RESTORE_SOURCE=""
-if aws s3 ls "$S3_BACKUP_KEY" >/dev/null 2>&1; then
+
+object_exists() {
+  local s3_uri="$1"
+  local key
+  key="$${s3_uri#s3://$MC_BUCKET/}"
+  aws s3api head-object --bucket "$MC_BUCKET" --key "$key" >/dev/null 2>&1
+}
+
+if object_exists "$S3_BACKUP_KEY"; then
   RESTORE_SOURCE="$S3_BACKUP_KEY"
+elif object_exists "$S3_BACKUP_KEY_GZ"; then
+  RESTORE_SOURCE="$S3_BACKUP_KEY_GZ"
 else
   LATEST_KEY=$(aws s3api list-objects-v2 \
     --bucket "$MC_BUCKET" \
@@ -136,17 +179,28 @@ fi
 
 if [ -n "$RESTORE_SOURCE" ]; then
   echo "Restoring from backup at $RESTORE_SOURCE"
-  aws s3 cp "$RESTORE_SOURCE" /tmp/restore.tar.gz
-  if tar -tzf /tmp/restore.tar.gz >/dev/null 2>&1; then
-    tar -xzf /tmp/restore.tar.gz -C $MC_ROOT
-    echo "Backup restore completed"
+  RESTORE_FILE="/tmp/restore.$(basename "$RESTORE_SOURCE")"
+  if aws s3 cp "$RESTORE_SOURCE" "$RESTORE_FILE"; then
+    if [[ "$RESTORE_FILE" == *.tar.gz ]]; then
+      if tar -tzf "$RESTORE_FILE" >/dev/null 2>&1; then
+        tar -xzf "$RESTORE_FILE" -C $MC_ROOT
+        echo "Backup restore completed"
+      else
+        echo "Backup restore skipped: gzip archive failed integrity check"
+      fi
+    elif tar -tf "$RESTORE_FILE" >/dev/null 2>&1; then
+      tar -xf "$RESTORE_FILE" -C $MC_ROOT
+      echo "Backup restore completed"
+    else
+      echo "Backup restore skipped: archive failed integrity check"
+    fi
   else
-    echo "Backup restore skipped: archive failed integrity check"
+    echo "Backup restore skipped: failed to download $RESTORE_SOURCE"
   fi
-  rm -f /tmp/restore.tar.gz
+  rm -f "$RESTORE_FILE"
   chown -R minecraft:minecraft $MC_ROOT
 else
-  echo "No backup found at $S3_BACKUP_KEY or under $S3_BACKUP_PREFIX"
+  echo "No backup found at $S3_BACKUP_KEY/$S3_BACKUP_KEY_GZ or under $S3_BACKUP_PREFIX"
 fi
 
 # Pre-populate server.properties if it doesn't exist
@@ -231,13 +285,33 @@ else
 fi
 
 if [[ "$ram_value" =~ ^[0-9]+$ ]] && [ "$ram_value" -gt 0 ]; then
-  ram_size="$${ram_value}M"
+  max_mb="$ram_value"
 else
-  ram_size="$DEFAULT_RAM"
+  max_mb="${minecraft_ram}"
 fi
 
+mem_total_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+if [[ "$mem_total_mb" =~ ^[0-9]+$ ]] && [ "$mem_total_mb" -gt 0 ]; then
+  # Keep headroom for kernel page cache and backup IO/compression tasks.
+  safe_cap_mb=$((mem_total_mb * 80 / 100))
+  if [ "$safe_cap_mb" -lt 512 ]; then
+    safe_cap_mb=512
+  fi
+  if [ "$max_mb" -gt "$safe_cap_mb" ]; then
+    max_mb="$safe_cap_mb"
+  fi
+fi
+
+min_mb=$((max_mb / 2))
+if [ "$min_mb" -lt 512 ]; then
+  min_mb=512
+fi
+
+ram_max="$${max_mb}M"
+ram_min="$${min_mb}M"
+
 JARNAME=$(cat "$(dirname "$0")/.jarname" 2>/dev/null || echo "server.jar")
-exec /usr/bin/java -Xmx"$ram_size" -Xms"$ram_size" -jar "$JARNAME" nogui
+exec /usr/bin/java -Xmx"$ram_max" -Xms"$ram_min" -jar "$JARNAME" nogui
 STARTSCRIPT
 chmod +x $MC_ROOT/start
 chown minecraft:minecraft $MC_ROOT/start
@@ -339,10 +413,8 @@ After=network.target
 User=minecraft
 WorkingDirectory=$MC_ROOT
 ExecStart=$MC_ROOT/start
-# Flush world state before stop, then trigger a final backup upload.
-ExecStop=/bin/bash -lc "if [ -p /run/minecraft.stdin ]; then timeout 5s /bin/bash -lc 'echo \"/save-all flush\" > /run/minecraft.stdin' || true; sleep 5; timeout 5s /bin/bash -lc 'echo \"/stop\" > /run/minecraft.stdin' || true; fi"
 ExecStopPost=-$MC_ROOT/minecraft_backup.sh
-TimeoutStopSec=900
+TimeoutStopSec=120
 Restart=on-failure
 Sockets=minecraft.socket
 StandardInput=socket

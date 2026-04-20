@@ -117,8 +117,8 @@ def lambda_handler(event, context):
         param_name = f"{PARAM_PREFIX}/{server}/instance_id"
         instance_id = get_parameter(param_name)
 
-        response = ec2.describe_instances(InstanceIds=[instance_id])
-        instance = response['Reservations'][0]['Instances'][0]
+        ec2_response = ec2.describe_instances(InstanceIds=[instance_id])
+        instance = ec2_response['Reservations'][0]['Instances'][0]
         state = instance['State']['Name']
 
         if state == 'stopped':
