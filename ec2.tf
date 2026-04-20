@@ -31,6 +31,7 @@ module "minecraft_server" {
   subnet_id                   = coalesce(try(each.value.subnet_id, null), local.subnet_id)
   instance_type               = each.value.instance_type
   mc_port                     = each.value.mc_port
+  ebs_volume_size             = try(each.value.ebs_volume_size, 8)
   allowed_cidrs               = try(each.value.allowed_cidrs, ["0.0.0.0/0"])
   mc_root_dir                 = var.mc_root_dir
   backup_bucket_name          = each.value.backup_bucket_name

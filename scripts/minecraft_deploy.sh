@@ -15,15 +15,20 @@ BACKUP_NAME="${backup_name}"
 S3_BACKUP_PREFIX="s3://$MC_BUCKET/backups/$BACKUP_NAME"
 S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar.gz"
 S3_BACKUP_PREFIX_KEY="backups/$BACKUP_NAME/"
-MC_VERSION="latest"
 MINECRAFT_JAR="server.jar"
-
-sudo yum update -y
+TECHNIC_SERVER_ZIP_URL="${server_download_url}"
 
 # Install dependencies -- This is for an ARM instance (t4g)
-rpm -ivh https://corretto.aws/downloads/latest/amazon-corretto-25-aarch64-linux-jdk.rpm || true
+# Forge/Technic modpacks (e.g. 1.12.2) require Java 8.
+# Vanilla Minecraft 1.17+ requires Java 17+; recent releases require Java 25.
+# Install the correct JDK based on whether a Technic server URL was provided.
+if [ -n "$TECHNIC_SERVER_ZIP_URL" ]; then
+  rpm -ivh https://corretto.aws/downloads/latest/amazon-corretto-8-aarch64-linux-jdk.rpm || true
+else
+  rpm -ivh https://corretto.aws/downloads/latest/amazon-corretto-25-aarch64-linux-jdk.rpm || true
+fi
 
-yum install -y amazon-cloudwatch-agent jq cronie net-tools
+yum install -y amazon-cloudwatch-agent jq cronie net-tools unzip
 
 # Configure CloudWatch Logs agent
 cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<CWCONFIG
@@ -81,73 +86,27 @@ MC_BUCKET="${backup_bucket_name}"
 BACKUP_NAME="${backup_name}"
 S3_BACKUP_PREFIX="s3://$MC_BUCKET/backups/$BACKUP_NAME"
 S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar.gz"
-S3_BACKUP_PREFIX_KEY="backups/$BACKUP_NAME/"
 
 exec >> $MC_ROOT/logs/backup.log 2>&1
 echo "=== Backup started at $(date) ==="
 
 BACKUP_FILE="/tmp/minecraft-backup-$BACKUP_NAME-$(date +%Y%m%d-%H%M%S).tar.gz"
-BACKUP_BASENAME="$(basename "$BACKUP_FILE")"
-S3_TIMESTAMP_KEY="$S3_BACKUP_PREFIX/$BACKUP_BASENAME"
-
-backup_save_disabled=0
-
-send_mc_fifo_cmd() {
-  local cmd="$1"
-  if [ -p /run/minecraft.stdin ]; then
-    timeout 5s /bin/bash -lc "printf '%s\\n' \"$cmd\" > /run/minecraft.stdin" || true
-  fi
-}
-
-if systemctl is-active --quiet minecraft.service && [ -p /run/minecraft.stdin ]; then
-  # Pause world auto-saving briefly so tar reads a consistent world state.
-  send_mc_fifo_cmd "save-off"
-  send_mc_fifo_cmd "save-all flush"
-  backup_save_disabled=1
-  sleep 3
-fi
-
-restore_save_state() {
-  if [ "$backup_save_disabled" -eq 1 ]; then
-    send_mc_fifo_cmd "save-on"
-  fi
-}
-
-trap restore_save_state EXIT
+S3_TIMESTAMP_KEY="$S3_BACKUP_PREFIX/$(basename "$BACKUP_FILE")"
 
 cd $MC_ROOT || exit 1
-echo "Creating tar: $BACKUP_FILE"
+tar --ignore-failed-read --warning=no-file-changed -czf "$BACKUP_FILE" --exclude="*.log" . || true
 
-if ! tar --ignore-failed-read --warning=no-file-changed \
-    -czf "$BACKUP_FILE" --exclude="*.log" .; then
-  echo "ERROR: Tar creation failed"
+if [ ! -s "$BACKUP_FILE" ]; then
+  echo "ERROR: Backup file not created or empty"
   exit 1
 fi
 
-if [ ! -f "$BACKUP_FILE" ]; then
-  echo "ERROR: Backup file not created"
-  exit 1
-fi
+/usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_TIMESTAMP_KEY" \
+  && /usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_BACKUP_KEY" \
+  && echo "Upload succeeded" \
+  || { echo "S3 upload FAILED"; rm -f "$BACKUP_FILE"; exit 1; }
 
-echo "Uploading timestamped backup to $S3_TIMESTAMP_KEY ..."
-/usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_TIMESTAMP_KEY"
-AWS_TS_EXIT=$?
-echo "Timestamped upload exit: $AWS_TS_EXIT"
-
-echo "Updating latest pointer at $S3_BACKUP_KEY ..."
-/usr/bin/aws s3 cp "$BACKUP_FILE" "$S3_BACKUP_KEY"
-AWS_LATEST_EXIT=$?
-echo "Latest upload exit: $AWS_LATEST_EXIT"
-
-if [ $AWS_TS_EXIT -eq 0 ] && [ $AWS_LATEST_EXIT -eq 0 ]; then
-  echo "Upload succeeded"
-  rm -f "$BACKUP_FILE"
-  echo "Backup file deleted"
-else
-  echo "S3 upload FAILED"
-  exit 1
-fi
-
+rm -f "$BACKUP_FILE"
 echo "=== Backup completed at $(date) ==="
 BACKUPSCRIPT
 
@@ -204,13 +163,52 @@ ${ops_json}
 OPS
 fi
 
-# Always download latest server.jar (ignores any server.jar restored from backup)
-wget -O $MC_ROOT/version_manifest.json https://launchermeta.mojang.com/mc/game/version_manifest.json
-MC_VERS=$(jq -r '.["latest"]["release"]' $MC_ROOT/version_manifest.json)
-VERSIONS_URL=$(jq -r '.["versions"][] | select(.id == "'$MC_VERS'") | .url' $MC_ROOT/version_manifest.json)
-SERVER_URL=$(curl -s $VERSIONS_URL | jq -r '.downloads.server.url')
-wget -O $MC_ROOT/$MINECRAFT_JAR $SERVER_URL
-echo "Downloaded Minecraft server version $MC_VERS"
+if [ -n "$TECHNIC_SERVER_ZIP_URL" ]; then
+  # --- Modpack (Technic/Forge) server setup ---
+  # Download and extract the Technic modpack server files into a temp directory,
+  # then copy only the mod-related content so a restored world/config is preserved.
+  TECHNIC_ZIP="/tmp/technic-server.zip"
+  TECHNIC_TMP="/tmp/technic-server"
+
+  echo "Downloading Technic server: $TECHNIC_SERVER_ZIP_URL"
+  wget -O "$TECHNIC_ZIP" "$TECHNIC_SERVER_ZIP_URL"
+  mkdir -p "$TECHNIC_TMP"
+  unzip -o "$TECHNIC_ZIP" -d "$TECHNIC_TMP"
+  rm -f "$TECHNIC_ZIP"
+
+  # Copy mod directories (overwrite to always run the correct pack version)
+  for dir in mods config libs coremods; do
+    if [ -d "$TECHNIC_TMP/$dir" ]; then
+      rm -rf "$MC_ROOT/$dir"
+      cp -r "$TECHNIC_TMP/$dir" "$MC_ROOT/"
+    fi
+  done
+
+  # Copy the Forge server JAR(s)
+  find "$TECHNIC_TMP" -maxdepth 1 -name "forge-*.jar" -exec cp {} "$MC_ROOT/" \;
+  find "$TECHNIC_TMP" -maxdepth 1 -name "minecraft_server.*.jar" -exec cp {} "$MC_ROOT/" \;
+  rm -rf "$TECHNIC_TMP"
+
+  # Identify the Forge JAR to use as the server entry point
+  MINECRAFT_JAR=$(find "$MC_ROOT" -maxdepth 1 -name "forge-*.jar" ! -name "*installer*" | head -1 | xargs -r basename)
+  if [ -z "$MINECRAFT_JAR" ]; then
+    MINECRAFT_JAR=$(find "$MC_ROOT" -maxdepth 1 -name "*.jar" ! -name "*installer*" | head -1 | xargs -r basename)
+  fi
+  echo "$MINECRAFT_JAR" > "$MC_ROOT/.jarname"
+  chown minecraft:minecraft "$MC_ROOT/.jarname"
+  echo "Using server JAR: $MINECRAFT_JAR"
+else
+  # --- Vanilla server setup ---
+  # Always download latest server.jar (ignores any server.jar restored from backup)
+  wget -O $MC_ROOT/version_manifest.json https://launchermeta.mojang.com/mc/game/version_manifest.json
+  MC_VERS=$(jq -r '.["latest"]["release"]' $MC_ROOT/version_manifest.json)
+  VERSIONS_URL=$(jq -r '.["versions"][] | select(.id == "'$MC_VERS'") | .url' $MC_ROOT/version_manifest.json)
+  SERVER_URL=$(curl -s $VERSIONS_URL | jq -r '.downloads.server.url')
+  wget -O $MC_ROOT/$MINECRAFT_JAR $SERVER_URL
+  echo "$MINECRAFT_JAR" > "$MC_ROOT/.jarname"
+  chown minecraft:minecraft "$MC_ROOT/.jarname"
+  echo "Downloaded Minecraft server version $MC_VERS"
+fi
 
 # Accept EULA
 cat > $MC_ROOT/eula.txt <<EULA
@@ -238,7 +236,8 @@ else
   ram_size="$DEFAULT_RAM"
 fi
 
-exec /usr/bin/java -Xmx"$ram_size" -Xms"$ram_size" -jar server.jar nogui
+JARNAME=$(cat "$(dirname "$0")/.jarname" 2>/dev/null || echo "server.jar")
+exec /usr/bin/java -Xmx"$ram_size" -Xms"$ram_size" -jar "$JARNAME" nogui
 STARTSCRIPT
 chmod +x $MC_ROOT/start
 chown minecraft:minecraft $MC_ROOT/start

@@ -171,6 +171,9 @@ module "ec2" {
   subnet_id                   = var.subnet_id
   vpc_security_group_ids      = [module.ec2_security_group.security_group_id]
   associate_public_ip_address = var.associate_public_ip_address
+  root_block_device = {
+    size = var.ebs_volume_size
+  }
   user_data_replace_on_change = true
 
   tags = merge(var.tags, {

@@ -138,6 +138,7 @@ variable "servers" {
     instance_type               = string
     mc_port                     = number
     minecraft_ram               = number
+    ebs_volume_size             = optional(number, 8)
     backup_frequency            = number
     backup_bucket_name          = string
     allowed_cidrs               = optional(list(string), ["0.0.0.0/0"])
@@ -146,7 +147,7 @@ variable "servers" {
     server_properties_file      = optional(string)
     ops_json_file               = optional(string)
     whitelist_json_file         = optional(string)
-    server_download_url         = optional(string)
+    server_download_url         = optional(string, "")
     tags                        = optional(map(string), {})
     region                      = string
   }))

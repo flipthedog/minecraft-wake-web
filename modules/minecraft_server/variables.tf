@@ -28,6 +28,12 @@ variable "mc_port" {
   type        = number
 }
 
+variable "ebs_volume_size" {
+  description = "Root EBS volume size in GiB"
+  type        = number
+  default     = 8
+}
+
 variable "allowed_cidrs" {
   description = "CIDRs allowed for SSH"
   type        = list(string)
