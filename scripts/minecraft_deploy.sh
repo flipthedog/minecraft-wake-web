@@ -13,8 +13,8 @@ MC_PORT="${mc_port}"
 BACKUP_FREQ="${backup_frequency}"  # in minutes
 BACKUP_NAME="${backup_name}"
 S3_BACKUP_PREFIX="s3://$MC_BUCKET/backups/$BACKUP_NAME"
-S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar"
-S3_BACKUP_KEY_GZ="$S3_BACKUP_PREFIX/latest.tar.gz"
+S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar.gz"
+S3_BACKUP_KEY_TAR="$S3_BACKUP_PREFIX/latest.tar"
 S3_BACKUP_PREFIX_KEY="backups/$BACKUP_NAME/"
 MINECRAFT_JAR="server.jar"
 TECHNIC_SERVER_ZIP_URL="${server_download_url}"
@@ -22,12 +22,62 @@ TECHNIC_SERVER_ZIP_URL="${server_download_url}"
 # Install dependencies -- This is for an ARM instance (t4g)
 # Forge/Technic modpacks (e.g. 1.12.2) require Java 8.
 # Vanilla Minecraft 1.17+ requires Java 17+; recent releases require Java 25.
-# Install the correct JDK based on whether a Technic server URL was provided.
+# Install with package-manager-first fallback so provisioning never silently
+# continues without Java.
+install_java() {
+  local desired_major="$1"
+  local rpm_url=""
+  local rpm_tmp="/tmp/amazon-corretto-$${desired_major}.rpm"
+  local pkgs=()
+
+  if [ "$desired_major" = "8" ]; then
+    pkgs=(
+      java-1.8.0-amazon-corretto-headless
+      java-1.8.0-amazon-corretto
+    )
+    rpm_url="https://corretto.aws/downloads/latest/amazon-corretto-8-aarch64-linux-jdk.rpm"
+  else
+    pkgs=(
+      java-25-amazon-corretto-headless
+      java-25-amazon-corretto
+      java-21-amazon-corretto-headless
+      java-21-amazon-corretto
+      java-17-amazon-corretto-headless
+      java-17-amazon-corretto
+    )
+    rpm_url="https://corretto.aws/downloads/latest/amazon-corretto-25-aarch64-linux-jdk.rpm"
+  fi
+
+  for pkg in "$${pkgs[@]}"; do
+    if yum install -y "$pkg"; then
+      return 0
+    fi
+  done
+
+  if curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$rpm_tmp" "$rpm_url"; then
+    rpm -Uvh "$rpm_tmp"
+    rm -f "$rpm_tmp"
+    return 0
+  fi
+
+  return 1
+}
+
 if [ -n "$TECHNIC_SERVER_ZIP_URL" ]; then
-  rpm -ivh https://corretto.aws/downloads/latest/amazon-corretto-8-aarch64-linux-jdk.rpm || true
+  install_java 8 || { echo "ERROR: failed to install Java 8"; exit 1; }
 else
-  rpm -ivh https://corretto.aws/downloads/latest/amazon-corretto-25-aarch64-linux-jdk.rpm || true
+  install_java 25 || { echo "ERROR: failed to install Java runtime for vanilla server"; exit 1; }
 fi
+
+JAVA_BIN="$(command -v java || true)"
+if [ -z "$JAVA_BIN" ]; then
+  JAVA_BIN="$(find /usr/lib/jvm -type f -name java 2>/dev/null | head -1 || true)"
+fi
+if [ -z "$JAVA_BIN" ]; then
+  echo "ERROR: Java installation appears to have succeeded, but no java executable was found"
+  exit 1
+fi
+echo "Java runtime detected at $JAVA_BIN"
 
 yum install -y amazon-cloudwatch-agent jq cronie net-tools unzip
 
@@ -86,7 +136,7 @@ MC_ROOT="${mc_root_dir}"
 MC_BUCKET="${backup_bucket_name}"
 BACKUP_NAME="${backup_name}"
 S3_BACKUP_PREFIX="s3://$MC_BUCKET/backups/$BACKUP_NAME"
-S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar"
+S3_BACKUP_KEY="$S3_BACKUP_PREFIX/latest.tar.gz"
 LOCK_FILE="/tmp/minecraft-backup-$BACKUP_NAME.lock"
 
 TAR_TIMEOUT="1200"
@@ -101,7 +151,7 @@ if ! flock -n 9; then
   exit 0
 fi
 
-BACKUP_FILE="/tmp/minecraft-backup-$BACKUP_NAME-$(date +%Y%m%d-%H%M%S).tar"
+BACKUP_FILE="/tmp/minecraft-backup-$BACKUP_NAME-$(date +%Y%m%d-%H%M%S).tar.gz"
 S3_TIMESTAMP_KEY="$S3_BACKUP_PREFIX/$(basename "$BACKUP_FILE")"
 
 cd $MC_ROOT || exit 1
@@ -123,6 +173,7 @@ fi
 
 if ! timeout "$TAR_TIMEOUT" ionice -c3 nice -n 19 \
   tar --ignore-failed-read --warning=no-file-changed \
+  --use-compress-program='gzip -1' \
   -cf "$BACKUP_FILE" "$${backup_targets[@]}"; then
   echo "ERROR: Tar creation timed out or failed"
   rm -f "$BACKUP_FILE"
@@ -164,8 +215,8 @@ object_exists() {
 
 if object_exists "$S3_BACKUP_KEY"; then
   RESTORE_SOURCE="$S3_BACKUP_KEY"
-elif object_exists "$S3_BACKUP_KEY_GZ"; then
-  RESTORE_SOURCE="$S3_BACKUP_KEY_GZ"
+elif object_exists "$S3_BACKUP_KEY_TAR"; then
+  RESTORE_SOURCE="$S3_BACKUP_KEY_TAR"
 else
   LATEST_KEY=$(aws s3api list-objects-v2 \
     --bucket "$MC_BUCKET" \
@@ -200,7 +251,7 @@ if [ -n "$RESTORE_SOURCE" ]; then
   rm -f "$RESTORE_FILE"
   chown -R minecraft:minecraft $MC_ROOT
 else
-  echo "No backup found at $S3_BACKUP_KEY/$S3_BACKUP_KEY_GZ or under $S3_BACKUP_PREFIX"
+  echo "No backup found at $S3_BACKUP_KEY/$S3_BACKUP_KEY_TAR or under $S3_BACKUP_PREFIX"
 fi
 
 # Pre-populate server.properties if it doesn't exist
@@ -274,6 +325,8 @@ cat > $MC_ROOT/start <<'STARTSCRIPT'
 #!/bin/bash
 set -e
 
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
 RAM_PARAM="/minecraft/${backup_name}/ram"
 DEFAULT_RAM="${minecraft_ram}M"
 
@@ -311,7 +364,16 @@ ram_max="$${max_mb}M"
 ram_min="$${min_mb}M"
 
 JARNAME=$(cat "$(dirname "$0")/.jarname" 2>/dev/null || echo "server.jar")
-exec /usr/bin/java -Xmx"$ram_max" -Xms"$ram_min" -jar "$JARNAME" nogui
+JAVA_BIN="$(command -v java 2>/dev/null || true)"
+if [ -z "$JAVA_BIN" ]; then
+  JAVA_BIN="$(find /usr/lib/jvm -type f -name java 2>/dev/null | head -1 || true)"
+fi
+if [ -z "$JAVA_BIN" ]; then
+  echo "ERROR: java executable not found" >&2
+  exit 1
+fi
+
+exec "$JAVA_BIN" -Xmx"$ram_max" -Xms"$ram_min" -jar "$JARNAME" nogui
 STARTSCRIPT
 chmod +x $MC_ROOT/start
 chown minecraft:minecraft $MC_ROOT/start

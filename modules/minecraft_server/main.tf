@@ -153,7 +153,7 @@ module "ec2" {
   instance_type        = var.instance_type
   iam_instance_profile = aws_iam_instance_profile.mc.id
 
-  user_data = templatefile("${path.root}/scripts/minecraft_deploy.sh", {
+  user_data_base64 = base64gzip(templatefile("${path.root}/scripts/minecraft_deploy.sh", {
     mc_root_dir               = var.mc_root_dir
     backup_bucket_name        = var.backup_bucket_name
     minecraft_ram             = var.minecraft_ram
@@ -166,7 +166,7 @@ module "ec2" {
     cloudwatch_log_group_init = local.log_group_init
     cloudwatch_log_group_srv  = local.log_group_server
     aws_region                = var.region
-  })
+  }))
 
   subnet_id                   = var.subnet_id
   vpc_security_group_ids      = [module.ec2_security_group.security_group_id]
